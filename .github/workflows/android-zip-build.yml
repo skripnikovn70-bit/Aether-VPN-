@@ -1,4 +1,4 @@
-name: Build APK from ZIP
+name: Build Debug APK
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Unpack ZIP & fix Gradle typo
+      - name: Unpack ZIP & apply quick fixes
         id: unpack
         shell: bash
         run: |
@@ -39,11 +39,25 @@ jobs:
           PROJECT_DIR=$(dirname "$SETTINGS")
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          # Автофикс опечатки в app/build.gradle.kts (дефис вместо точки)
+          # 1. Фикс опечатки в app/build.gradle.kts (дефис вместо точки)
           if [ -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
             sed -i 's/libs\.androidx\.hilt\.navigation-compose/libs.androidx.hilt.navigation.compose/g' "$PROJECT_DIR/app/build.gradle.kts"
           fi
-          echo "Проект найден: $PROJECT_DIR"
+
+          # 2. Фикс дубля val strings в HomeScreen.kt
+          HOME_KT="$PROJECT_DIR/app/src/main/java/com/aether/vpn/feature/home/HomeScreen.kt"
+          if [ -f "$HOME_KT" ]; then
+            awk '!( $0 ~ /^[[:space:]]*val strings = AetherStrings\.current[[:space:]]*$/ && prev == $0 ) { print } { prev = $0 }' "$HOME_KT" > "${HOME_KT}.tmp"
+            mv "${HOME_KT}.tmp" "$HOME_KT"
+          fi
+
+          # 3. Фикс Sequence.takeLast(3) -> toList().takeLast(3) в CoreManager.kt
+          CORE_KT="$PROJECT_DIR/app/src/main/java/com/aether/vpn/vpn/core/CoreManager.kt"
+          if [ -f "$CORE_KT" ]; then
+            sed -i 's/filter { it\.isNotBlank() }\.takeLast(3)/filter { it.isNotBlank() }.toList().takeLast(3)/g' "$CORE_KT"
+          fi
+
+          echo "Проект найден и пропатчен: $PROJECT_DIR"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -86,35 +100,9 @@ jobs:
         working-directory: ${{ steps.unpack.outputs.project_dir }}
         run: gradle :app:assembleDebug --stacktrace
 
-      - name: Build Signed Release APK & AAB (if secrets exist)
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        env:
-          KS_B64: ${{ secrets.AETHER_KEYSTORE_BASE64 }}
-          KS_PASS: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.AETHER_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
-            echo "Секреты подписи не заданы — пропускаем Release, загружаем Debug APK."
-            exit 0
-          fi
-          KS="$RUNNER_TEMP/release.jks"
-          echo "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS"
-          export AETHER_KEYSTORE_PATH="$KS"
-          export AETHER_KEYSTORE_PASSWORD="$KS_PASS"
-          export AETHER_KEY_ALIAS="$KEY_ALIAS"
-          export AETHER_KEY_PASSWORD="$KEY_PASS"
-          gradle :app:assembleRelease :app:bundleRelease --stacktrace
-          rm -f "$KS"
-
-      - name: Upload APK & AAB
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: AetherVPN-Build
-          path: |
-            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
-            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/release/*.apk
-            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/bundle/release/*.aab
+          name: AetherVPN-Debug-APK
+          path: ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error 
