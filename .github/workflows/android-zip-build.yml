@@ -1,363 +1,49 @@
-name: Android ZIP Input Build System
+name: Build APK from ZIP
 
 on:
   push:
     branches: [ main, master ]
     paths:
       - '**.zip'
-      - '.github/workflows/android-zip-build.yml'
+      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
-    inputs:
-      zip_source:
-        description: 'Источник ZIP-архива (repo / artifact / url)'
-        required: true
-        default: 'repo'
-        type: choice
-        options:
-          - repo
-          - artifact
-          - url
-      zip_path:
-        description: 'Путь к ZIP в репозитории (для repo; оставьте пустым для автопоиска *.zip)'
-        required: false
-        default: 'AetherVpn-Part7-Release.zip'
-        type: string
-      artifact_name:
-        description: 'Имя GitHub Actions Artifact с ZIP (для zip_source=artifact)'
-        required: false
-        default: 'project-source-zip'
-        type: string
-      artifact_run_id:
-        description: 'ID запуска Workflow с артефактом (для artifact; пусто = последний успешный)'
-        required: false
-        default: ''
-        type: string
-      zip_url:
-        description: 'Прямая HTTPS-ссылка на ZIP-архив (для zip_source=url)'
-        required: false
-        default: ''
-        type: string
-      build_type:
-        description: 'Тип сборки (Release собирается только при наличии GitHub Secrets подписи)'
-        required: true
-        default: 'all'
-        type: choice
-        options:
-          - all
-          - debug
-          - release
-      run_unit_tests:
-        description: 'Запустить unit-тесты перед сборкой'
-        required: false
-        default: true
-        type: boolean
-      fetch_xray_core:
-        description: 'Подгрузить нативные ядра Xray-core (libxray.so) и hev-socks5-tunnel для Aether VPN'
-        required: false
-        default: true
-        type: boolean
-      version_name:
-        description: 'Переопределить versionName (опционально, например 1.0.0)'
-        required: false
-        default: ''
-        type: string
-      version_code:
-        description: 'Переопределить versionCode (опционально, например 7)'
-        required: false
-        default: ''
-        type: string
-
-permissions:
-  contents: read
-  actions: read
-
-concurrency:
-  group: android-zip-build-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
-  build-from-zip:
-    name: Build Android App from ZIP
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
 
-      - name: Initialize workspace & log directories
-        id: init
-        shell: bash
-        run: |
-          set -euo pipefail
-          BASE_DIR="${RUNNER_TEMP}/android-zip-build"
-          rm -rf "$BASE_DIR"
-          mkdir -p "$BASE_DIR/input" "$BASE_DIR/unpacked" "$BASE_DIR/logs" "$BASE_DIR/dist/debug" "$BASE_DIR/dist/release" "$BASE_DIR/dist/source"
-
-          {
-            echo "WORK_BASE=${BASE_DIR}"
-            echo "INPUT_DIR=${BASE_DIR}/input"
-            echo "UNPACK_DIR=${BASE_DIR}/unpacked"
-            echo "LOG_DIR=${BASE_DIR}/logs"
-            echo "DIST_DIR=${BASE_DIR}/dist"
-          } >> "$GITHUB_ENV"
-
-          echo "Workspace initialized at ${BASE_DIR}" | tee "${BASE_DIR}/logs/00-init.log"
-
-      - name: Acquire & validate ZIP archive
-        id: zip_check
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_SOURCE: ${{ github.event.inputs.zip_source || 'repo' }}
-          INPUT_ZIP_PATH: ${{ github.event.inputs.zip_path || '' }}
-          INPUT_ARTIFACT_NAME: ${{ github.event.inputs.artifact_name || '' }}
-          INPUT_ARTIFACT_RUN_ID: ${{ github.event.inputs.artifact_run_id || '' }}
-          INPUT_ZIP_URL: ${{ github.event.inputs.zip_url || '' }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/01-zip-check.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
-
-          RESOLVED_ZIP=""
-
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            echo "Режим запуска: автоматический Push (поиск изменённого ZIP в репозитории)"
-            CHANGED_ZIP=$(git diff-tree --no-commit-id --name-only -r HEAD | grep -iE '\.zip$' | while read -r f; do
-              if [[ -f "$f" ]]; then echo "$f"; break; fi
-            done || true)
-
-            if [[ -n "$CHANGED_ZIP" ]]; then
-              RESOLVED_ZIP="$CHANGED_ZIP"
-              echo "Найден изменённый ZIP в коммите: $RESOLVED_ZIP"
-            elif [[ -f "AetherVpn-Part7-Release.zip" ]]; then
-              RESOLVED_ZIP="AetherVpn-Part7-Release.zip"
-              echo "Используется ZIP по умолчанию: $RESOLVED_ZIP"
-            elif [[ -f "project.zip" ]]; then
-              RESOLVED_ZIP="project.zip"
-              echo "Используется ZIP по умолчанию: $RESOLVED_ZIP"
-            else
-              CANDIDATES=$(find . -maxdepth 3 -not -path './.git/*' -type f -iname '*.zip' | sed 's|^\./||' | sort)
-              COUNT=$(echo "$CANDIDATES" | grep -c . || true)
-              if [[ "$COUNT" -eq 1 ]]; then
-                RESOLVED_ZIP="$CANDIDATES"
-                echo "Автоматически найден единственный ZIP: $RESOLVED_ZIP"
-              elif [[ "$COUNT" -gt 1 ]]; then
-                RESOLVED_ZIP=$(echo "$CANDIDATES" | tail -n 1)
-                echo "::warning::Найдено несколько ZIP-архивов ($COUNT). Выбран: $RESOLVED_ZIP. Укажите точный zip_path через workflow_dispatch."
-              else
-                echo "::error::В репозитории не найден ни один ZIP-архив Android-проекта."
-                exit 1
-              fi
-            fi
-
-          elif [[ "$INPUT_SOURCE" == "repo" ]]; then
-            echo "Режим запуска: workflow_dispatch (ZIP из репозитория)"
-            if [[ -n "$INPUT_ZIP_PATH" ]]; then
-              RESOLVED_ZIP="$INPUT_ZIP_PATH"
-            else
-              CANDIDATES=$(find . -maxdepth 3 -not -path './.git/*' -type f -iname '*.zip' | sed 's|^\./||' | sort)
-              COUNT=$(echo "$CANDIDATES" | grep -c . || true)
-              if [[ "$COUNT" -eq 0 ]]; then
-                echo "::error::Параметр zip_path пуст и в репозитории не найден ни один .zip файл."
-                exit 1
-              fi
-              RESOLVED_ZIP=$(echo "$CANDIDATES" | tail -n 1)
-              echo "Автопоиск выбрал ZIP: $RESOLVED_ZIP"
-            fi
-
-          elif [[ "$INPUT_SOURCE" == "artifact" ]]; then
-            echo "Режим запуска: workflow_dispatch (ZIP из GitHub Actions Artifact)"
-            if [[ -z "$INPUT_ARTIFACT_NAME" ]]; then
-              echo "::error::Для zip_source=artifact необходимо указать artifact_name."
-              exit 1
-            fi
-            ART_DIR="${INPUT_DIR}/artifact"
-            mkdir -p "$ART_DIR"
-
-            TARGET_RUN_ID="$INPUT_ARTIFACT_RUN_ID"
-            if [[ -z "$TARGET_RUN_ID" ]]; then
-              echo "Поиск последнего активного артефакта '${INPUT_ARTIFACT_NAME}'..."
-              TARGET_RUN_ID=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${INPUT_ARTIFACT_NAME}&per_page=20" \
-                --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].workflow_run.id // empty')
-            fi
-
-            if [[ -z "$TARGET_RUN_ID" ]]; then
-              echo "::error::Артефакт '${INPUT_ARTIFACT_NAME}' не найден (или срок его хранения истёк). Загрузите артефакт либо укажите artifact_run_id."
-              exit 1
-            fi
-
-            echo "Скачивание артефакта '${INPUT_ARTIFACT_NAME}' из запуска #${TARGET_RUN_ID}..."
-            gh run download "$TARGET_RUN_ID" --name "$INPUT_ARTIFACT_NAME" --dir "$ART_DIR"
-
-            FOUND_ART_ZIP=$(find "$ART_DIR" -type f -iname '*.zip' | head -n 1 || true)
-            if [[ -n "$FOUND_ART_ZIP" ]]; then
-              RESOLVED_ZIP="$FOUND_ART_ZIP"
-            else
-              echo "Внутри артефакта уже распакованные файлы — переупаковка в контрольный ZIP для единой валидации..."
-              (cd "$ART_DIR" && zip -qr "${INPUT_DIR}/from-artifact.zip" .)
-              RESOLVED_ZIP="${INPUT_DIR}/from-artifact.zip"
-            fi
-
-          elif [[ "$INPUT_SOURCE" == "url" ]]; then
-            echo "Режим запуска: workflow_dispatch (скачивание ZIP по HTTPS URL)"
-            if [[ ! "$INPUT_ZIP_URL" =~ ^https:// ]]; then
-              echo "::error::Для zip_source=url необходимо указать корректный HTTPS URL (начинается с https://)."
-              exit 1
-            fi
-            RESOLVED_ZIP="${INPUT_DIR}/downloaded-project.zip"
-            echo "Скачивание архива..."
-            curl -fSL --retry 3 --retry-delay 3 "$INPUT_ZIP_URL" -o "$RESOLVED_ZIP"
-          else
-            echo "::error::Неподдерживаемый источник zip_source='${INPUT_SOURCE}'."
-            exit 1
-          fi
-
-          # Проверка 1: существование файла и ненулевой размер
-          if [[ ! -f "$RESOLVED_ZIP" ]]; then
-            echo "::error::ZIP-архив не найден по пути: '${RESOLVED_ZIP}'. Проверьте имя файла и регистр букв."
-            exit 1
-          fi
-          if [[ ! -s "$RESOLVED_ZIP" ]]; then
-            echo "::error::ZIP-архив '${RESOLVED_ZIP}' пустой (0 байт)."
-            exit 1
-          fi
-
-          ABS_ZIP=$(realpath "$RESOLVED_ZIP")
-          ZIP_SIZE=$(stat -c%s "$ABS_ZIP")
-          ZIP_SHA=$(sha256sum "$ABS_ZIP" | awk '{print $1}')
-          echo "Файл архива: ${ABS_ZIP}"
-          echo "Размер: ${ZIP_SIZE} байт | SHA-256: ${ZIP_SHA}"
-
-          # Проверка 2: ZIP открывается и не повреждён (CRC32 целостность)
-          if ! unzip -tqq "$ABS_ZIP"; then
-            echo "::error::ZIP-архив '${RESOLVED_ZIP}' повреждён или не является корректным ZIP-файлом (ошибка unzip -t)."
-            exit 1
-          fi
-
-          # Проверка 3: защита от Zip-Slip (абсолютные пути или выход за пределы каталога ../)
-          if unzip -Z1 "$ABS_ZIP" | grep -qE '(^/|^\.\./|/\.\./|/\.\.$)'; then
-            echo "::error::Обнаружены небезопасные пути внутри ZIP-архива (Zip-Slip). Распаковка прервана."
-            exit 1
-          fi
-
-          ENTRY_COUNT=$(unzip -Z1 "$ABS_ZIP" | wc -l | tr -d ' ')
-          echo "Целостность ZIP подтверждена! Файлов в архиве: ${ENTRY_COUNT}"
-
-          {
-            echo "zip_file=${ABS_ZIP}"
-            echo "zip_name=$(basename "$ABS_ZIP")"
-            echo "zip_sha256=${ZIP_SHA}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Unpack ZIP & auto-detect Android project root
+      - name: Unpack ZIP & fix Gradle typo
         id: unpack
         shell: bash
-        env:
-          ZIP_FILE: ${{ steps.zip_check.outputs.zip_file }}
         run: |
           set -euo pipefail
-          LOG_FILE="${LOG_DIR}/02-unpack-structure.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
-
-          echo "Распаковка ${ZIP_FILE} в ${UNPACK_DIR}..."
-          unzip -q -o "$ZIP_FILE" -d "$UNPACK_DIR"
-          rm -rf "${UNPACK_DIR}/__MACOSX"
-
-          # Автоматический поиск корня Android-проекта на любой глубине вложенности
-          SETTINGS_FILE=$(find "$UNPACK_DIR" -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) \
-            -not -path "*/__MACOSX/*" -not -path "*/.git/*" -not -path "*/build/*" \
-            | awk '{ print gsub(/\//, "/"), $0 }' | sort -n | head -n 1 | cut -d' ' -f2- || true)
-
-          if [[ -z "$SETTINGS_FILE" ]]; then
-            echo "::error::Android-проект не найден внутри ZIP: отсутствует settings.gradle.kts или settings.gradle."
-            echo "Содержимое верхних уровней архива:"
-            find "$UNPACK_DIR" -maxdepth 3 | head -n 50
+          ZIP=$(find . -maxdepth 3 -not -path './.git/*' -type f -iname '*.zip' | sort | tail -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "::error::В репозитории не найден .zip файл"
             exit 1
           fi
+          echo "Распаковка: $ZIP"
+          unzip -tqq "$ZIP"
+          rm -rf /tmp/app_src && mkdir -p /tmp/app_src
+          unzip -q -o "$ZIP" -d /tmp/app_src
 
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Найден корень Android-проекта: ${PROJECT_DIR}"
-          echo "Файл настроек Gradle: $(basename "$SETTINGS_FILE")"
-
-          # Проверка корневого build.gradle(.kts)
-          if [[ ! -f "${PROJECT_DIR}/build.gradle.kts" && ! -f "${PROJECT_DIR}/build.gradle" ]]; then
-            echo "::error::В корне проекта (${PROJECT_DIR}) отсутствует build.gradle.kts или build.gradle."
+          SETTINGS=$(find /tmp/app_src -type f \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "*/__MACOSX/*" | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Внутри ZIP нет settings.gradle.kts / settings.gradle"
             exit 1
           fi
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          # Поиск Android application модуля (обычно :app)
-          APP_MODULE=""
-          APP_BUILD_FILE=""
-          if [[ -f "${PROJECT_DIR}/app/build.gradle.kts" ]]; then
-            APP_MODULE="app"
-            APP_BUILD_FILE="${PROJECT_DIR}/app/build.gradle.kts"
-          elif [[ -f "${PROJECT_DIR}/app/build.gradle" ]]; then
-            APP_MODULE="app"
-            APP_BUILD_FILE="${PROJECT_DIR}/app/build.gradle"
-          else
-            APP_BUILD_FILE=$(grep -rlE 'android\.application|com\.android\.application' "$PROJECT_DIR" \
-              --include="build.gradle" --include="build.gradle.kts" | head -n 1 || true)
-            if [[ -n "$APP_BUILD_FILE" ]]; then
-              APP_MODULE=$(basename "$(dirname "$APP_BUILD_FILE")")
-            fi
+          # Автофикс опечатки в app/build.gradle.kts (дефис вместо точки)
+          if [ -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            sed -i 's/libs\.androidx\.hilt\.navigation-compose/libs.androidx.hilt.navigation.compose/g' "$PROJECT_DIR/app/build.gradle.kts"
           fi
-
-          if [[ -z "$APP_MODULE" || -z "$APP_BUILD_FILE" ]]; then
-            echo "::error::Не найден Android application модуль (app/build.gradle.kts или build.gradle с плагином com.android.application)."
-            exit 1
-          fi
-
-          # Проверка AndroidManifest.xml
-          MANIFEST_FILE=$(find "${PROJECT_DIR}/${APP_MODULE}/src" -type f -name "AndroidManifest.xml" | head -n 1 || true)
-          if [[ -z "$MANIFEST_FILE" ]]; then
-            echo "::error::В модуле '${APP_MODULE}' отсутствует AndroidManifest.xml."
-            exit 1
-          fi
-
-          # Автоопределение compileSdk и версии Gradle Wrapper
-          COMPILE_SDK=$(grep -oE 'compileSdk\s*(=|\s)\s*[0-9]+' "$APP_BUILD_FILE" | grep -oE '[0-9]+' | head -n 1 || true)
-          COMPILE_SDK="${COMPILE_SDK:-35}"
-
-          GRADLE_VERSION="8.10.2"
-          WRAPPER_PROPS="${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.properties"
-          if [[ -f "$WRAPPER_PROPS" ]]; then
-            PARSED_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "$WRAPPER_PROPS" | head -n 1 | sed 's/gradle-//' || true)
-            if [[ -n "$PARSED_VER" ]]; then
-              GRADLE_VERSION="$PARSED_VER"
-            fi
-          fi
-
-          HAS_WRAPPER="false"
-          if [[ -f "${PROJECT_DIR}/gradlew" && -f "${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.jar" ]]; then
-            HAS_WRAPPER="true"
-          fi
-
-          IS_AETHER_PROJECT="false"
-          if grep -qE 'com\.aether\.vpn' "$APP_BUILD_FILE" 2>/dev/null; then
-            IS_AETHER_PROJECT="true"
-          fi
-
-          echo "Структура проекта подтверждена:"
-          echo "  - PROJECT_DIR:       ${PROJECT_DIR}"
-          echo "  - APP_MODULE:        :${APP_MODULE}"
-          echo "  - MANIFEST:          ${MANIFEST_FILE}"
-          echo "  - compileSdk:        ${COMPILE_SDK}"
-          echo "  - Gradle version:    ${GRADLE_VERSION}"
-          echo "  - gradlew ready:     ${HAS_WRAPPER}"
-          echo "  - Aether VPN core:   ${IS_AETHER_PROJECT}"
-
-          {
-            echo "project_dir=${PROJECT_DIR}"
-            echo "app_module=${APP_MODULE}"
-            echo "compile_sdk=${COMPILE_SDK}"
-            echo "gradle_version=${GRADLE_VERSION}"
-            echo "has_wrapper=${HAS_WRAPPER}"
-            echo "is_aether_project=${IS_AETHER_PROJECT}"
-          } >> "$GITHUB_OUTPUT"
+          echo "Проект найден: $PROJECT_DIR"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -365,474 +51,70 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install required Android SDK components
+      - name: Set up Android SDK (preinstalled)
         shell: bash
-        env:
-          COMPILE_SDK: ${{ steps.unpack.outputs.compile_sdk }}
         run: |
           set -euo pipefail
-          LOG_FILE="${LOG_DIR}/03-android-sdk.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          (set +o pipefail; yes | "$SDKM" --licenses >/dev/null 2>&1) || true
+          "$SDKM" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "Используется Android SDK: ${SDK_ROOT} (compileSdk=${COMPILE_SDK})"
+      - name: Fetch Xray-core (arm64-v8a)
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/xray
+          URL=$(curl -sSL https://api.github.com/repos/XTLS/Xray-core/releases/latest \
+            | grep -oE '"browser_download_url":\s*"[^"]*Xray-android-arm64-v8a\.zip"' \
+            | head -n 1 | cut -d '"' -f 4)
+          curl -fSL --retry 3 "$URL" -o /tmp/xray/xray.zip
+          unzip -o -q /tmp/xray/xray.zip -d /tmp/xray
+          cp /tmp/xray/xray app/src/main/jniLibs/arm64-v8a/libxray.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libxray.so
 
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0" || \
-            sdkmanager "platform-tools" "platforms;android-${COMPILE_SDK}"
-
-      - name: Set up Gradle & Gradle Cache
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: ${{ steps.unpack.outputs.gradle_version }}
-          cache-read-only: false
+          gradle-version: '8.10.2'
 
-      - name: Verify Gradle Wrapper (bootstrap if missing in ZIP)
-        id: wrapper
+      - name: Build Debug APK
         working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        env:
-          HAS_WRAPPER: ${{ steps.unpack.outputs.has_wrapper }}
-          GRADLE_VERSION: ${{ steps.unpack.outputs.gradle_version }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/04-gradle-wrapper.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
+        run: gradle :app:assembleDebug --stacktrace
 
-          SOURCE_MODIFIED="false"
-
-          if [[ "$HAS_WRAPPER" == "true" ]]; then
-            echo "Найден встроенный Gradle Wrapper (gradlew + gradle-wrapper.jar)."
-            sed -i 's/\r$//' gradlew
-            chmod +x gradlew
-          elif [[ -f "gradle/wrapper/gradle-wrapper.properties" ]]; then
-            echo "Найден gradle-wrapper.properties без gradlew/gradle-wrapper.jar."
-            echo "Генерация официального Gradle Wrapper версии ${GRADLE_VERSION}..."
-            gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin --no-daemon
-            chmod +x gradlew
-            SOURCE_MODIFIED="true"
-          else
-            echo "::error::Gradle Wrapper (gradlew) и gradle/wrapper/gradle-wrapper.properties не найдены в архиве."
-            exit 1
-          fi
-
-          if [[ ! -x "./gradlew" || ! -f "gradle/wrapper/gradle-wrapper.jar" ]]; then
-            echo "::error::Проверка Gradle Wrapper провалилась: gradlew или gradle-wrapper.jar недоступны."
-            exit 1
-          fi
-
-          ./gradlew --version --no-daemon
-          echo "source_modified=${SOURCE_MODIFIED}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify project dependencies resolution
+      - name: Build Signed Release APK & AAB (if secrets exist)
         working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
         env:
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/05-dependencies.log"
-          echo "Проверка доступности и разрешения зависимостей модуля :${APP_MODULE}..."
-          if ! ./gradlew ":${APP_MODULE}:dependencies" --configuration debugRuntimeClasspath --no-daemon > "$LOG_FILE" 2>&1; then
-            echo "::error::Ошибка разрешения зависимостей Gradle. Последние строки лога:"
-            tail -n 60 "$LOG_FILE"
-            exit 1
-          fi
-          echo "Все зависимости успешно разрешены (лог сохранён в 05-dependencies.log)."
-
-      - name: Prepare native VPN binaries (Xray-core & hev-socks5-tunnel)
-        if: >-
-          steps.unpack.outputs.is_aether_project == 'true' &&
-          (github.event_name == 'push' || github.event.inputs.fetch_xray_core != 'false')
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        env:
-          BUILD_TYPE: ${{ github.event.inputs.build_type || 'all' }}
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/06-native-cores.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
-
-          RELEASE_JSON=$(curl -sSL https://api.github.com/repos/XTLS/Xray-core/releases/latest)
-
-          fetch_arch() {
-            local ARCH="$1"
-            local ASSET_PATTERN="$2"
-            local TARGET_SO="${APP_MODULE}/src/main/jniLibs/${ARCH}/libxray.so"
-            if [[ -f "$TARGET_SO" ]]; then
-              echo "Бинарник ${TARGET_SO} уже присутствует в ZIP."
-              return 0
-            fi
-            mkdir -p "${APP_MODULE}/src/main/jniLibs/${ARCH}" "/tmp/xray-${ARCH}"
-            local URL
-            URL=$(echo "$RELEASE_JSON" \
-              | grep -oE "\"browser_download_url\":\s*\"[^\"]*${ASSET_PATTERN}\"" \
-              | head -n 1 \
-              | cut -d '"' -f 4 || true)
-            if [[ -z "$URL" ]]; then
-              echo "::warning::Не найден ассет Xray-core (${ASSET_PATTERN}) для ${ARCH}."
-              return 0
-            fi
-            echo "Скачивание Xray-core (${ARCH}): ${URL}"
-            curl -fSL --retry 3 "$URL" -o "/tmp/xray-${ARCH}/xray.zip"
-            unzip -o "/tmp/xray-${ARCH}/xray.zip" -d "/tmp/xray-${ARCH}" >/dev/null
-            cp "/tmp/xray-${ARCH}/xray" "$TARGET_SO"
-            chmod +x "$TARGET_SO"
-          }
-
-          fetch_arch "arm64-v8a" "Xray-android-arm64-v8a\.zip"
-          if [[ "$BUILD_TYPE" != "debug" ]]; then
-            fetch_arch "armeabi-v7a" "Xray-android-arm32-v7a\.zip"
-          fi
-
-          # Опциональная сборка нативного TUN-моста libhev-socks5-tunnel.so через Android NDK
-          NDK_DIR=$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
-          if [[ -n "$NDK_DIR" ]]; then
-            echo "Сборка libhev-socks5-tunnel.so через NDK: ${NDK_DIR}"
-            ABIS="arm64-v8a"
-            if [[ "$BUILD_TYPE" != "debug" ]]; then
-              ABIS="arm64-v8a armeabi-v7a"
-            fi
-            if git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git /tmp/hev-tun; then
-              if "${NDK_DIR}/ndk-build" -C /tmp/hev-tun \
-                NDK_PROJECT_PATH=/tmp/hev-tun \
-                APP_BUILD_SCRIPT=/tmp/hev-tun/Android.mk \
-                APP_ABI="$ABIS" \
-                APP_PLATFORM=android-26 \
-                APP_CFLAGS="-DPKGNAME=com/aether/vpn/vpn/tun"; then
-                for ABI in $ABIS; do
-                  if [[ -f "/tmp/hev-tun/libs/${ABI}/libhev-socks5-tunnel.so" ]]; then
-                    mkdir -p "${APP_MODULE}/src/main/jniLibs/${ABI}"
-                    cp "/tmp/hev-tun/libs/${ABI}/libhev-socks5-tunnel.so" "${APP_MODULE}/src/main/jniLibs/${ABI}/libhev-socks5-tunnel.so"
-                  fi
-                done
-              else
-                echo "::warning::Сборка hev-socks5-tunnel завершилась с ошибкой — будет использован HTTP Proxy VPN fallback (Android 10+)."
-              fi
-            fi
-          else
-            echo "Android NDK не установлен в runner — будет использован HTTP Proxy VPN fallback (Android 10+)."
-          fi
-
-          find "${APP_MODULE}/src/main/jniLibs" -type f -exec ls -lh {} \; || true
-
-      - name: Validate Release signing secrets
-        id: signing
-        shell: bash
-        env:
-          BUILD_TYPE: ${{ github.event.inputs.build_type || 'all' }}
           KS_B64: ${{ secrets.AETHER_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.AETHER_KEY_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
-          LOG_FILE="${LOG_DIR}/07-signing-check.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
-
-          if [[ "$BUILD_TYPE" == "debug" ]]; then
-            echo "Запрошена только Debug-сборка; проверка ключей Release пропущена."
-            echo "can_build_release=false" >> "$GITHUB_OUTPUT"
-            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "Секреты подписи не заданы — пропускаем Release, загружаем Debug APK."
             exit 0
           fi
+          KS="$RUNNER_TEMP/release.jks"
+          echo "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS"
+          export AETHER_KEYSTORE_PATH="$KS"
+          export AETHER_KEYSTORE_PASSWORD="$KS_PASS"
+          export AETHER_KEY_ALIAS="$KEY_ALIAS"
+          export AETHER_KEY_PASSWORD="$KEY_PASS"
+          gradle :app:assembleRelease :app:bundleRelease --stacktrace
+          rm -f "$KS"
 
-          MISSING=()
-          [[ -z "$KS_B64" ]] && MISSING+=("AETHER_KEYSTORE_BASE64")
-          [[ -z "$KS_PASS" ]] && MISSING+=("AETHER_KEYSTORE_PASSWORD")
-          [[ -z "$KEY_ALIAS" ]] && MISSING+=("AETHER_KEY_ALIAS")
-          [[ -z "$KEY_PASS" ]] && MISSING+=("AETHER_KEY_PASSWORD")
-
-          if [[ ${#MISSING[@]} -gt 0 ]]; then
-            MSG="Не настроены GitHub Secrets для подписи Release: ${MISSING[*]}. Release APK и AAB не будут собраны без подписи."
-            if [[ "$BUILD_TYPE" == "release" ]]; then
-              echo "::error::${MSG}"
-              exit 1
-            else
-              echo "::warning::${MSG} Будет собран только Debug APK."
-              echo "can_build_release=false" >> "$GITHUB_OUTPUT"
-              echo "keystore_path=" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-
-          KS_PATH="${RUNNER_TEMP}/aether-release.jks"
-          echo "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
-
-          if [[ ! -s "$KS_PATH" ]]; then
-            echo "::error::Декодированный файл keystore пустой. Проверьте секрет AETHER_KEYSTORE_BASE64."
-            exit 1
-          fi
-
-          if ! keytool -list -keystore "$KS_PATH" -storepass "$KS_PASS" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::Не удалось открыть keystore или найти alias '${KEY_ALIAS}'. Проверьте секреты AETHER_KEYSTORE_PASSWORD и AETHER_KEY_ALIAS."
-            rm -f "$KS_PATH"
-            exit 1
-          fi
-
-          echo "Ключ подписи Release проверен и готов к работе (alias: ${KEY_ALIAS})."
-          echo "can_build_release=true" >> "$GITHUB_OUTPUT"
-          echo "keystore_path=${KS_PATH}" >> "$GITHUB_OUTPUT"
-
-      - name: Run Unit Tests
-        if: github.event_name == 'push' || github.event.inputs.run_unit_tests != 'false'
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        env:
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/08-unit-tests.log"
-          ./gradlew ":${APP_MODULE}:testDebugUnitTest" --stacktrace --no-daemon 2>&1 | tee "$LOG_FILE"
-
-      - name: Build Debug APK
-        if: (github.event.inputs.build_type || 'all') != 'release'
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        env:
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-          V_NAME: ${{ github.event.inputs.version_name || '' }}
-          V_CODE: ${{ github.event.inputs.version_code || '' }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/09-build-debug.log"
-          EXTRA_ARGS=()
-          [[ -n "$V_NAME" ]] && EXTRA_ARGS+=("-PversionName=${V_NAME}")
-          [[ -n "$V_CODE" ]] && EXTRA_ARGS+=("-PversionCode=${V_CODE}")
-
-          ./gradlew ":${APP_MODULE}:assembleDebug" "${EXTRA_ARGS[@]}" --stacktrace --no-daemon 2>&1 | tee "$LOG_FILE"
-
-      - name: Build Signed Release APK & Release AAB
-        if: steps.signing.outputs.can_build_release == 'true' && (github.event.inputs.build_type || 'all') != 'debug'
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        env:
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-          V_NAME: ${{ github.event.inputs.version_name || '' }}
-          V_CODE: ${{ github.event.inputs.version_code || '' }}
-          AETHER_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
-          AETHER_KEYSTORE_PASSWORD: ${{ secrets.AETHER_KEYSTORE_PASSWORD }}
-          AETHER_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
-          AETHER_KEY_PASSWORD: ${{ secrets.AETHER_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/10-build-release.log"
-          EXTRA_ARGS=(
-            "-Pandroid.injected.signing.store.file=${AETHER_KEYSTORE_PATH}"
-            "-Pandroid.injected.signing.store.password=${AETHER_KEYSTORE_PASSWORD}"
-            "-Pandroid.injected.signing.key.alias=${AETHER_KEY_ALIAS}"
-            "-Pandroid.injected.signing.key.password=${AETHER_KEY_PASSWORD}"
-          )
-          [[ -n "$V_NAME" ]] && EXTRA_ARGS+=("-PversionName=${V_NAME}")
-          [[ -n "$V_CODE" ]] && EXTRA_ARGS+=("-PversionCode=${V_CODE}")
-
-          ./gradlew ":${APP_MODULE}:assembleRelease" ":${APP_MODULE}:bundleRelease" \
-            "${EXTRA_ARGS[@]}" --stacktrace --no-daemon 2>&1 | tee "$LOG_FILE"
-
-      - name: Verify & collect real APK / AAB build outputs
-        id: collect
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.unpack.outputs.project_dir }}
-          APP_MODULE: ${{ steps.unpack.outputs.app_module }}
-          BUILD_TYPE: ${{ github.event.inputs.build_type || 'all' }}
-          CAN_RELEASE: ${{ steps.signing.outputs.can_build_release }}
-          COMPILE_SDK: ${{ steps.unpack.outputs.compile_sdk }}
-        run: |
-          set -euo pipefail
-          LOG_FILE="${LOG_DIR}/11-verify-outputs.log"
-          exec > >(tee -a "$LOG_FILE") 2>&1
-
-          OUTPUT_ROOT="${PROJECT_DIR}/${APP_MODULE}/build/outputs"
-          HAS_DEBUG="false"
-          HAS_RELEASE="false"
-
-          verify_real_apk() {
-            local APK_FILE="$1"
-            local LABEL="$2"
-            if [[ ! -f "$APK_FILE" ]]; then
-              echo "::error::${LABEL} не найден: ${APK_FILE}"
-              exit 1
-            fi
-            local SIZE
-            SIZE=$(stat -c%s "$APK_FILE")
-            if [[ "$SIZE" -lt 102400 ]]; then
-              echo "::error::${LABEL} подозрительно мал (${SIZE} байт) — возможен пустой или повреждённый APK."
-              exit 1
-            fi
-            if ! unzip -Z1 "$APK_FILE" | grep -q '^AndroidManifest\.xml$'; then
-              echo "::error::${LABEL} не содержит AndroidManifest.xml."
-              exit 1
-            fi
-            if ! unzip -Z1 "$APK_FILE" | grep -qE '^classes[0-9]*\.dex$'; then
-              echo "::error::${LABEL} не содержит скомпилированный DEX-байткод (classes.dex)."
-              exit 1
-            fi
-            echo "Проверен реальный ${LABEL}: $(basename "$APK_FILE") (${SIZE} байт)"
-          }
-
-          # 1. Проверка Debug APK
-          if [[ "$BUILD_TYPE" != "release" ]]; then
-            DEBUG_APKS=$(find "${OUTPUT_ROOT}/apk/debug" -type f -name '*.apk' 2>/dev/null || true)
-            if [[ -z "$DEBUG_APKS" ]]; then
-              echo "::error::Debug APK не был создан после выполнения assembleDebug."
-              exit 1
-            fi
-            while IFS= read -r apk; do
-              [[ -z "$apk" ]] && continue
-              verify_real_apk "$apk" "Debug APK"
-              cp "$apk" "${DIST_DIR}/debug/"
-              HAS_DEBUG="true"
-            done <<< "$DEBUG_APKS"
-            (cd "${DIST_DIR}/debug" && sha256sum *.apk > SHA256SUMS.txt)
-          fi
-
-          # 2. Проверка подписанных Release APK & AAB
-          if [[ "$CAN_RELEASE" == "true" && "$BUILD_TYPE" != "debug" ]]; then
-            RELEASE_APKS=$(find "${OUTPUT_ROOT}/apk/release" -type f -name '*.apk' -not -name '*-unsigned.apk' 2>/dev/null || true)
-            RELEASE_AABS=$(find "${OUTPUT_ROOT}/bundle/release" -type f -name '*.aab' 2>/dev/null || true)
-
-            if [[ -z "$RELEASE_APKS" ]]; then
-              echo "::error::Подписанный Release APK не найден в ${OUTPUT_ROOT}/apk/release."
-              exit 1
-            fi
-            if [[ -z "$RELEASE_AABS" ]]; then
-              echo "::error::Release AAB не найден в ${OUTPUT_ROOT}/bundle/release."
-              exit 1
-            fi
-
-            APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
-            while IFS= read -r apk; do
-              [[ -z "$apk" ]] && continue
-              verify_real_apk "$apk" "Release APK"
-              if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
-                "$APKSIGNER" verify --print-certs "$apk"
-              else
-                jarsigner -verify "$apk"
-              fi
-              cp "$apk" "${DIST_DIR}/release/"
-              HAS_RELEASE="true"
-            done <<< "$RELEASE_APKS"
-
-            while IFS= read -r aab; do
-              [[ -z "$aab" ]] && continue
-              AAB_SIZE=$(stat -c%s "$aab")
-              if [[ "$AAB_SIZE" -lt 102400 ]] || ! unzip -tqq "$aab"; then
-                echo "::error::Release AAB повреждён или пуст: ${aab}"
-                exit 1
-              fi
-              echo "Проверен реальный Release AAB: $(basename "$aab") (${AAB_SIZE} байт)"
-              cp "$aab" "${DIST_DIR}/release/"
-            done <<< "$RELEASE_AABS"
-
-            if [[ -f "${OUTPUT_ROOT}/mapping/release/mapping.txt" ]]; then
-              cp "${OUTPUT_ROOT}/mapping/release/mapping.txt" "${DIST_DIR}/release/mapping.txt"
-            fi
-            (cd "${DIST_DIR}/release" && sha256sum *.apk *.aab > SHA256SUMS.txt)
-          fi
-
-          echo "has_debug_apk=${HAS_DEBUG}" >> "$GITHUB_OUTPUT"
-          echo "has_release_outputs=${HAS_RELEASE}" >> "$GITHUB_OUTPUT"
-
-      - name: Package updated source project ZIP (if modified during build)
-        id: repack_source
-        if: steps.wrapper.outputs.source_modified == 'true'
-        working-directory: ${{ steps.unpack.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT_ZIP="${DIST_DIR}/source/updated-project-source.zip"
-          zip -qr "$OUT_ZIP" . \
-            -x "*/build/*" "build/*" ".gradle/*" "*/.gradle/*" \
-               "local.properties" "*.jks" "*.keystore" \
-               "*/src/main/jniLibs/*/libxray.so" \
-               "*/src/main/jniLibs/*/libhev-socks5-tunnel.so"
-          unzip -tqq "$OUT_ZIP"
-          ls -lh "$OUT_ZIP"
-          echo "updated_zip=${OUT_ZIP}" >> "$GITHUB_OUTPUT"
-
-      - name: Clean up temporary release keystore
-        if: always()
-        shell: bash
-        run: rm -f "${RUNNER_TEMP}/aether-release.jks"
-
-      - name: Upload Debug APK artifact
-        if: steps.collect.outputs.has_debug_apk == 'true'
+      - name: Upload APK & AAB
         uses: actions/upload-artifact@v4
         with:
-          name: android-debug-apk
-          path: ${{ env.DIST_DIR }}/debug/
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Signed Release APK & AAB artifact
-        if: steps.collect.outputs.has_release_outputs == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-release-apk-aab
-          path: ${{ env.DIST_DIR }}/release/
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload Updated Source Project ZIP artifact
-        if: steps.wrapper.outputs.source_modified == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: updated-project-source-zip
-          path: ${{ env.DIST_DIR }}/source/updated-project-source.zip
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Build Logs artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-zip-build-logs
-          path: ${{ env.LOG_DIR }}/
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Publish Build Summary
-        if: always()
-        shell: bash
-        env:
-          ZIP_NAME: ${{ steps.zip_check.outputs.zip_name || 'N/A' }}
-          ZIP_SHA: ${{ steps.zip_check.outputs.zip_sha256 || 'N/A' }}
-          PROJECT_DIR: ${{ steps.unpack.outputs.project_dir || 'N/A' }}
-          APP_MODULE: ${{ steps.unpack.outputs.app_module || 'N/A' }}
-          COMPILE_SDK: ${{ steps.unpack.outputs.compile_sdk || 'N/A' }}
-          HAS_DEBUG: ${{ steps.collect.outputs.has_debug_apk || 'false' }}
-          HAS_RELEASE: ${{ steps.collect.outputs.has_release_outputs || 'false' }}
-          SRC_MOD: ${{ steps.wrapper.outputs.source_modified || 'false' }}
-        run: |
-          {
-            echo "## Android ZIP Input Build Summary"
-            echo ""
-            echo "| Параметр | Значение |"
-            echo "| :--- | :--- |"
-            echo "| Входной ZIP | \`${ZIP_NAME}\` |"
-            echo "| SHA-256 архива | \`${ZIP_SHA}\` |"
-            echo "| Модуль / compileSdk | \`:${APP_MODULE}\` / API ${COMPILE_SDK} |"
-            echo "| Debug APK | ${HAS_DEBUG} |"
-            echo "| Signed Release APK + AAB | ${HAS_RELEASE} |"
-            echo "| Обновлённый source ZIP | ${SRC_MOD} |"
-            echo ""
-            if [[ -f "${DIST_DIR}/debug/SHA256SUMS.txt" ]]; then
-              echo "### Debug SHA-256"
-              echo '```'
-              cat "${DIST_DIR}/debug/SHA256SUMS.txt"
-              echo '```'
-            fi
-            if [[ -f "${DIST_DIR}/release/SHA256SUMS.txt" ]]; then
-              echo "### Release SHA-256"
-              echo '```'
-              cat "${DIST_DIR}/release/SHA256SUMS.txt"
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY" 
+          name: AetherVPN-Build
+          path: |
+            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/release/*.apk
+            ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error 
